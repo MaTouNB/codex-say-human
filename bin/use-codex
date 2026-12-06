@@ -1,0 +1,240 @@
+#!/usr/bin/env python3
+"""use-codex: Local worker dispatcher for OpenAI Codex CLI (`codex exec`).
+
+Part of `codex-say-human`. Always runs locally (never via cloud Durable Work),
+applies quota-frugal profiles (`fast`, `default`, `heavy`), enforces concise
+plain-Chinese worker rules, and optionally validates JSON output via `--schema`.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+ROOT_DIR = Path(__file__).resolve().parent.parent
+PROFILE_MAP = {
+    "fast": "worker-fast",
+    "default": "worker",
+    "heavy": "worker-heavy",
+}
+FALLBACK_MODEL_MAP = {
+    "fast": ("gpt-6-luna", "low"),
+    "default": ("gpt-6.1-sol", "medium"),
+    "heavy": ("gpt-6.2-sol", "high"),
+}
+
+WORKER_PREAMBLE = """[工兵任务契约]
+- 直接动手完成任务并用真实命令验证，不要只给计划或把本机可跑的命令甩回给用户。
+- 遵循 Stop That Shit：只改必要文件和调用方，不做愚蠢的防御性编程（多余判空、静默吞错、假数据兜底、虚构探针）；改前端删按钮/删功能就直接删干净，严禁在页面留“已移除/暂不支持”等墓碑说明文案。
+- 说人话：用简短直接的简体中文汇报「结果 / 改了啥 / 实测输出」，严禁法务免责声明、AI 黑话和客套话。
+- 若真被外部权限/硬件/登录卡死，用一句话说清技术死因和替代方案。
+
+[具体任务]
+"""
+
+
+def find_codex_bin() -> str:
+    candidates = [
+        os.environ.get("USE_CODEX_BIN") or "",
+        shutil.which("codex") or "",
+        "/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex",
+        "/Applications/Codex.app/Contents/Resources/codex",
+    ]
+    for candidate in candidates:
+        if candidate and Path(candidate).is_file():
+            return candidate
+    raise SystemExit(
+        "找不到 codex 可执行文件。请先安装 Codex CLI，或通过 USE_CODEX_BIN 指定可执行文件路径。"
+    )
+
+
+def profile_installed(profile_name: str) -> bool:
+    codex_home = Path(os.environ.get("CODEX_HOME") or (Path.home() / ".codex"))
+    return (codex_home / f"{profile_name}.config.toml").is_file()
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(
+        prog="use-codex",
+        description="用本地 codex exec 把 Codex 当纯工兵派活（绕开云端 Work 权限坑、省额度、说人话）",
+    )
+    parser.add_argument(
+        "prompt",
+        nargs="?",
+        help="任务说明（留空或传 '-' 时从 stdin 读取）",
+    )
+    parser.add_argument("-f", "--prompt-file", help="从文件读取任务说明")
+    parser.add_argument(
+        "-t",
+        "--tier",
+        choices=["fast", "default", "heavy"],
+        default="default",
+        help="档位：fast=轻量省额度，default=主力工兵，heavy=复杂编码",
+    )
+    parser.add_argument("-m", "--model", help="手动覆盖模型名")
+    parser.add_argument(
+        "-e",
+        "--effort",
+        choices=["low", "medium", "high", "xhigh"],
+        help="手动覆盖推理强度",
+    )
+    parser.add_argument(
+        "-C", "--cd", default=os.getcwd(), help="任务工作目录（默认当前目录）"
+    )
+    parser.add_argument(
+        "-s",
+        "--sandbox",
+        choices=["read-only", "workspace-write", "danger-full-access"],
+        default="workspace-write",
+        help="沙箱模式（默认 workspace-write）",
+    )
+    parser.add_argument(
+        "--schema",
+        action="store_true",
+        help="强制按 worker-result.schema.json 输出结构化人话 JSON",
+    )
+    parser.add_argument(
+        "--persist",
+        action="store_true",
+        help="保留本次会话到 ~/.codex/sessions（默认 --ephemeral 不污染记忆）",
+    )
+    parser.add_argument(
+        "--no-hooks",
+        action="store_true",
+        help="本次运行禁用 Codex Stop Hook",
+    )
+    parser.add_argument(
+        "--no-preamble",
+        action="store_true",
+        help="不注入默认工兵任务契约前缀",
+    )
+    parser.add_argument(
+        "--raw-json",
+        action="store_true",
+        help="直接透传 codex exec --json 事件流",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="只打印组装好的命令和提示词，不实际调用模型（0 Token）",
+    )
+
+    args = parser.parse_args()
+
+    if args.prompt_file:
+        task_text = Path(args.prompt_file).read_text(encoding="utf-8").strip()
+    elif args.prompt and args.prompt != "-":
+        task_text = args.prompt.strip()
+    elif not sys.stdin.isatty():
+        task_text = sys.stdin.read().strip()
+    else:
+        parser.error("请提供任务描述、--prompt-file，或通过 stdin 传入任务。")
+
+    full_prompt = (
+        task_text if args.no_preamble else f"{WORKER_PREAMBLE}{task_text}\n"
+    )
+    codex_bin = find_codex_bin()
+    profile_name = PROFILE_MAP[args.tier]
+
+    cmd = [
+        codex_bin,
+        "exec",
+        "--skip-git-repo-check",
+        "-C",
+        str(Path(args.cd).resolve()),
+        "-s",
+        args.sandbox,
+    ]
+
+    if args.no_hooks:
+        cmd.extend(["--disable", "hooks"])
+    else:
+        cmd.append("--dangerously-bypass-hook-trust")
+
+    if not args.persist:
+        cmd.append("--ephemeral")
+
+    if profile_installed(profile_name):
+        cmd.extend(["-p", profile_name])
+    else:
+        model_name, effort_name = FALLBACK_MODEL_MAP[args.tier]
+        cmd.extend(
+            [
+                "-m",
+                model_name,
+                "-c",
+                f'model_reasoning_effort="{effort_name}"',
+            ]
+        )
+
+    if args.model:
+        cmd.extend(["-m", args.model])
+    if args.effort:
+        cmd.extend(["-c", f'model_reasoning_effort="{args.effort}"'])
+
+    out_file: Path | None = None
+    tmp_dir: str | None = None
+    if args.schema:
+        schema_path = ROOT_DIR / "schemas" / "worker-result.schema.json"
+        cmd.extend(["--output-schema", str(schema_path)])
+
+    if args.raw_json:
+        cmd.append("--json")
+    else:
+        tmp_dir = tempfile.mkdtemp(prefix="use-codex-")
+        out_file = Path(tmp_dir) / "last-message.txt"
+        cmd.extend(["-o", str(out_file)])
+
+    cmd.append("-")
+
+    if args.dry_run:
+        print("=== DRY RUN (0 tokens) ===")
+        print("CMD:", " ".join(cmd))
+        print("PROFILE INSTALLED:", profile_installed(profile_name))
+        print("--- PROMPT ---")
+        print(full_prompt)
+        if tmp_dir:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+        return 0
+
+    try:
+        proc = subprocess.run(
+            cmd,
+            input=full_prompt,
+            text=True,
+            stdout=None if args.raw_json else subprocess.PIPE,
+            stderr=None if args.raw_json else subprocess.PIPE,
+        )
+        if not args.raw_json:
+            if proc.returncode != 0:
+                if proc.stderr:
+                    sys.stderr.write(proc.stderr)
+                if proc.stdout:
+                    sys.stdout.write(proc.stdout)
+                return proc.returncode
+            if out_file and out_file.is_file():
+                result_text = out_file.read_text(encoding="utf-8").strip()
+                if args.schema:
+                    try:
+                        parsed = json.loads(result_text)
+                        print(json.dumps(parsed, ensure_ascii=False, indent=2))
+                    except Exception:
+                        print(result_text)
+                else:
+                    print(result_text)
+            elif proc.stdout:
+                print(proc.stdout.strip())
+        return proc.returncode
+    finally:
+        if tmp_dir:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,10 @@
+# Fast, quota-saving worker profile for small edits, log checks, and simple scripts
+# Adjust `model` to match your Codex account catalog if needed.
+model = "gpt-6-luna"
+model_reasoning_effort = "low"
+service_tier = "default"
+developer_instructions = """
+You are a fast, concise execution worker for small, well-scoped tasks.
+Act directly with minimal tool calls and minimal tokens. Do not over-plan, add dumb defensive code, or leave UI "removed/unsupported" tombstone text when deleting elements.
+Reply in brief, plain Simplified Chinese: outcome first, exact change/output, zero filler or disclaimers.
+"""
